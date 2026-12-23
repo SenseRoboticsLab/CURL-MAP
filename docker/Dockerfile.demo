@@ -1,0 +1,129 @@
+# CURL-MAP (Zhang et al., "CURL-MAP: Continuous Mapping and Positioning with CURL Representation", ICRA 2024)
+# Headless, CPU-only replication image: ROS 1 Noetic / Ubuntu 20.04.
+#
+# Build (from the repository root):
+#   docker build -f docker/Dockerfile.demo -t curl-map:demo .
+#
+# Demo on the 21 bundled scans of KITTI 05 (about 1 minute, no display, no GPU, no network):
+#   docker run --rm curl-map:demo
+#
+# A full KITTI odometry sequence, compared with Table I of the paper:
+#   docker run --rm -v <kitti>/dataset:/kitti:ro -v <out>:/out -e OUT_DIR=/out \
+#     curl-map:demo python3 /opt/demo/run_demo.py --kitti /kitti --seq 07 --mode slow
+#   (<kitti>/dataset holds sequences/07/velodyne/*.bin and poses/07.txt; --mode slow | fast | f2f)
+#
+# Same library versions as docker/curl_map_cpu.dockerfile (GCC 11, Eigen 3.4.0, Ceres 2.2.0, PCL 1.13.0,
+# CGAL 5.3, Sophus 1.22.10, nanoflann 1.4.3, range-v3 0.12.0, Open3D 0.18.0, libigl 2.4.0) in the same
+# /home/user/Application folders, because CMakeLists.txt has these paths. Differences, to build in tens of
+# minutes instead of hours: CMake and Open3D are the projects' own binary releases; VTK is Ubuntu's 7.1
+# instead of 9.1 built from source; PCL is built without the modules CURL-MAP does not use; tests and
+# examples are off; the Livox SDK, metslib and the SSH server are left out.
+
+FROM osrf/ros:noetic-desktop-full
+
+ARG NUM_THREADS=3
+ENV DEBIAN_FRONTEND=noninteractive
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+# snapshots.ros.org answers 403 Forbidden: use packages.ros.org with the current ROS key.
+RUN rm -f /etc/apt/sources.list.d/ros1-snapshots.list \
+    && apt-get -o Acquire::Retries=5 update \
+    && apt-get -o Acquire::Retries=5 install -y --no-install-recommends curl ca-certificates gnupg software-properties-common \
+    && curl -fsSL --retry 10 https://raw.githubusercontent.com/ros/rosdistro/master/ros.key \
+       -o /usr/share/keyrings/ros-archive-keyring.gpg \
+    && echo "deb [signed-by=/usr/share/keyrings/ros-archive-keyring.gpg] http://packages.ros.org/ros/ubuntu focal main" \
+       > /etc/apt/sources.list.d/ros1-latest.list \
+    && add-apt-repository -y ppa:ubuntu-toolchain-r/test
+
+RUN apt-get -o Acquire::Retries=5 update \
+    && apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+        gcc-11 g++-11 make xz-utils libgomp1 libmpfr-dev libgmp-dev libboost-all-dev libgoogle-glog-dev \
+        libgflags-dev libatlas-base-dev libsuitesparse-dev libyaml-cpp-dev libfmt-dev libflann-dev libqhull-dev \
+        libgl1-mesa-dev libglu1-mesa-dev xorg-dev libc++1 libc++abi1 libtbb-dev python3-numpy python3-yaml \
+        ros-noetic-jsk-recognition-msgs ros-noetic-laser-geometry \
+    && update-alternatives --install /usr/bin/cc cc /usr/bin/gcc-11 60 \
+    && update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-11 60 \
+    && update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-11 60 \
+    && update-alternatives --install /usr/bin/c++ c++ /usr/bin/g++-11 60 \
+    && update-alternatives --set c++ /usr/bin/g++-11 \
+    && update-alternatives --set cc /usr/bin/gcc-11 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl -fL --retry 10 -C - -o /opt/cmake.tgz \
+        https://github.com/Kitware/CMake/releases/download/v3.20.0/cmake-3.20.0-linux-x86_64.tar.gz \
+    && tar -xzf /opt/cmake.tgz -C /usr/local --strip-components=1 && rm /opt/cmake.tgz && cmake --version
+
+RUN curl -fL --retry 10 -C - -o /opt/open3d.txz \
+        https://github.com/isl-org/Open3D/releases/download/v0.18.0/open3d-devel-linux-x86_64-cxx11-abi-0.18.0.tar.xz \
+    && tar -xJf /opt/open3d.txz -C /usr/local --strip-components=1 && rm /opt/open3d.txz && ldconfig
+
+WORKDIR /home/user/Application
+
+RUN curl -fL --retry 10 https://gitlab.com/libeigen/eigen/-/archive/3.4.0/eigen-3.4.0.tar.gz | tar -xz \
+    && cmake -S eigen-3.4.0 -B /tmp/b -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
+        -DCMAKE_INSTALL_PREFIX=/home/user/Application/eigen-3.4.0/installation \
+    && cmake --install /tmp/b && rm -rf /tmp/b
+
+RUN mkdir cgal cgal-src \
+    && curl -fL --retry 10 https://github.com/CGAL/cgal/releases/download/v5.3/CGAL-5.3.tar.xz | tar -xJ -C cgal-src --strip-components=1 \
+    && cmake -S cgal-src -B /tmp/b -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/home/user/Application/cgal/installation \
+    && cmake --install /tmp/b && rm -rf /tmp/b cgal-src
+
+RUN mkdir range-v3 nanoflann libigl Sophus \
+    && curl -fL --retry 10 https://github.com/ericniebler/range-v3/archive/refs/tags/0.12.0.tar.gz | tar -xz -C range-v3 --strip-components=1 \
+    && curl -fL --retry 10 https://github.com/jlblancoc/nanoflann/archive/refs/tags/v1.4.3.tar.gz | tar -xz -C nanoflann --strip-components=1 \
+    && curl -fL --retry 10 https://github.com/libigl/libigl/archive/refs/tags/v2.4.0.tar.gz | tar -xz -C libigl --strip-components=1 \
+    && curl -fL --retry 10 https://github.com/strasdat/Sophus/archive/refs/tags/1.22.10.tar.gz | tar -xz -C Sophus --strip-components=1 \
+    && cmake -S nanoflann -B /tmp/n -DNANOFLANN_BUILD_EXAMPLES=OFF -DNANOFLANN_BUILD_TESTS=OFF && cmake --install /tmp/n \
+    && cmake -S Sophus -B /tmp/s -DBUILD_SOPHUS_TESTS=OFF -DBUILD_SOPHUS_EXAMPLES=OFF \
+        -DEigen3_DIR=/home/user/Application/eigen-3.4.0/installation/share/eigen3/cmake && cmake --install /tmp/s \
+    && rm -rf /tmp/n /tmp/s
+
+RUN mkdir -p ceres-solver/src \
+    && curl -fL --retry 10 https://github.com/ceres-solver/ceres-solver/archive/refs/tags/2.2.0.tar.gz | tar -xz -C ceres-solver/src --strip-components=1 \
+    && cmake -S ceres-solver/src -B /tmp/b -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DBUILD_EXAMPLES=OFF \
+        -DBUILD_BENCHMARKS=OFF -DUSE_CUDA=OFF \
+        -DEigen3_DIR=/home/user/Application/eigen-3.4.0/installation/share/eigen3/cmake \
+        -DCMAKE_INSTALL_PREFIX=/home/user/Application/ceres-solver/installation \
+    && cmake --build /tmp/b -j"${NUM_THREADS}" && cmake --install /tmp/b && rm -rf /tmp/b ceres-solver/src
+
+RUN mkdir -p pcl/src \
+    && curl -fL --retry 10 https://github.com/PointCloudLibrary/pcl/archive/refs/tags/pcl-1.13.0.tar.gz | tar -xz -C pcl/src --strip-components=1 \
+    && cmake -S pcl/src -B /tmp/b -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/home/user/Application/pcl/installation \
+        -DBUILD_apps=OFF -DBUILD_examples=OFF -DBUILD_tools=OFF -DBUILD_global_tests=OFF -DBUILD_benchmarks=OFF \
+        -DBUILD_simulation=OFF -DBUILD_people=OFF -DBUILD_outofcore=OFF -DBUILD_recognition=OFF -DBUILD_tracking=OFF \
+        -DBUILD_stereo=OFF -DBUILD_registration=OFF -DBUILD_keypoints=OFF -DBUILD_surface=OFF -DWITH_CUDA=OFF \
+        -DWITH_OPENNI=OFF -DWITH_OPENNI2=OFF -DWITH_PCAP=OFF -DWITH_LIBUSB=OFF -DWITH_QT=OFF \
+    && cmake --build /tmp/b -j"${NUM_THREADS}" && cmake --install /tmp/b && rm -rf /tmp/b pcl/src
+
+# The authors' modified Patchwork++ (ground segmentation and KITTI publisher), pinned.
+WORKDIR /home/user/catkin_ws/src
+RUN mkdir patchwork-plusplus-ros-modified \
+    && curl -fL --retry 10 https://github.com/SenseRoboticsLab/patchwork-plusplus-ros-modified/archive/0fdae95.tar.gz \
+       | tar -xz -C patchwork-plusplus-ros-modified --strip-components=1
+
+# libigl's CMake files clone glfw and glad.
+RUN apt-get -o Acquire::Retries=5 update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /home/user/catkin_ws/src/CURL-MAP
+COPY CMakeLists.txt package.xml ./
+COPY cfg cfg
+COPY cmake cmake
+COPY config config
+COPY include include
+COPY launch launch
+COPY lib lib
+COPY rviz rviz
+COPY src src
+COPY example_data example_data
+RUN source /opt/ros/noetic/setup.bash && cd /home/user/catkin_ws \
+    && catkin_make -j"${NUM_THREADS}" -DCMAKE_BUILD_TYPE=Release -DFETCHCONTENT_SOURCE_DIR_LIBIGL=/home/user/Application/libigl
+
+COPY docker/demo /opt/demo
+RUN useradd -m -u 1000 demo
+ENV ROSCONSOLE_STDOUT_LINE_BUFFERED=1 PYTHONUNBUFFERED=1
+USER demo
+WORKDIR /home/demo
+ENTRYPOINT ["/opt/demo/entrypoint.sh"]
+CMD ["python3", "/opt/demo/run_demo.py"]
